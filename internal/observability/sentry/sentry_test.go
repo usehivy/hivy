@@ -260,6 +260,80 @@ func TestBeforeSend_ScrubbsRequestURL(t *testing.T) {
 	}
 }
 
+func TestBeforeSend_DropsErrAbortHandlerRecovery(t *testing.T) {
+	event := sentrygo.NewEvent()
+	got := beforeSend(event, &sentrygo.EventHint{RecoveredException: http.ErrAbortHandler})
+	if got != nil {
+		t.Fatal("beforeSend kept an http.ErrAbortHandler recovery, want nil")
+	}
+}
+
+func TestBeforeSend_KeepsRealPanic(t *testing.T) {
+	event := sentrygo.NewEvent()
+	got := beforeSend(event, &sentrygo.EventHint{RecoveredException: "boom"})
+	if got != event {
+		t.Fatal("beforeSend dropped a real panic, want the event")
+	}
+}
+
+func TestMiddleware_DoesNotReportErrAbortHandler(t *testing.T) {
+	transport := &captureTransport{}
+	installTestSentry(t, transport)
+
+	handler := Middleware()(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != http.ErrAbortHandler {
+				t.Fatalf("recovered = %v, want http.ErrAbortHandler", recovered)
+			}
+		}()
+		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/proxy", nil))
+	}()
+
+	if transport.event.Load() != nil {
+		t.Fatal("Middleware reported http.ErrAbortHandler to Sentry")
+	}
+}
+
+func TestMiddleware_StillReportsRealPanic(t *testing.T) {
+	transport := &captureTransport{}
+	installTestSentry(t, transport)
+
+	handler := Middleware()(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("boom")
+	}))
+
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != "boom" {
+				t.Fatalf("recovered = %v, want boom", recovered)
+			}
+		}()
+		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/proxy", nil))
+	}()
+
+	if transport.event.Load() == nil {
+		t.Fatal("Middleware dropped a real panic")
+	}
+}
+
+func installTestSentry(t *testing.T, transport sentrygo.Transport) {
+	t.Helper()
+	if err := sentrygo.Init(sentrygo.ClientOptions{
+		Dsn:        "",
+		Transport:  transport,
+		BeforeSend: beforeSend,
+	}); err != nil {
+		t.Fatalf("sentry init: %v", err)
+	}
+	prev := initialized.Load()
+	initialized.Store(true)
+	t.Cleanup(func() { initialized.Store(prev) })
+}
+
 func TestBeforeSend_NilEventPassesThrough(t *testing.T) {
 	if result := beforeSend(nil, nil); result != nil {
 		t.Fatalf("expected nil for nil event, got %v", result)

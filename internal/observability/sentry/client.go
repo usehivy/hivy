@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"sync/atomic"
@@ -58,10 +59,29 @@ func scrubSensitiveQueryParams(rawURL string) string {
 	return u.String()
 }
 
-// beforeSend scrubs sensitive query params from request URLs before transmission.
-func beforeSend(event *sentrygo.Event, _ *sentrygo.EventHint) *sentrygo.Event {
+// isAbortHandlerRecovery reports whether a recovered panic is net/http's
+// deliberate ErrAbortHandler, raised when a client disconnects mid-response
+// (for example by httputil.ReverseProxy). It is control flow, not a defect, so
+// it must not become a Sentry event; sentryhttp repanics it either way.
+func isAbortHandlerRecovery(hint *sentrygo.EventHint) bool {
+	if hint == nil || hint.RecoveredException == nil {
+		return false
+	}
+	if hint.RecoveredException == http.ErrAbortHandler {
+		return true
+	}
+	err, ok := hint.RecoveredException.(error)
+	return ok && errors.Is(err, http.ErrAbortHandler)
+}
+
+// beforeSend scrubs sensitive query params from request URLs before transmission,
+// and drops the deliberate http.ErrAbortHandler panic raised on client disconnects.
+func beforeSend(event *sentrygo.Event, hint *sentrygo.EventHint) *sentrygo.Event {
 	if event == nil {
 		return event
+	}
+	if isAbortHandlerRecovery(hint) {
+		return nil
 	}
 	if event.Request != nil {
 		// URL is a full URL string.
